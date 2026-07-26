@@ -30,7 +30,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, NamedTuple
 
 
-ENGINES = ("codex", "claude", "droid", "copilot", "pi", "opencode", "cursor")
+ENGINES = ("codex", "claude", "droid", "copilot", "pi", "opencode", "cursor", "grok")
 ENGINE_ALIASES = {"cursor-agent": "cursor"}
 ENGINE_CHOICES = (*ENGINES, *ENGINE_ALIASES)
 ALL_REVIEWERS = ("codex", "claude", "pi")
@@ -798,6 +798,7 @@ THINKING_LEVELS_BY_ENGINE = {
     "pi": {"off", "minimal", "low", "medium", "high", "xhigh"},
     "opencode": {"minimal", "low", "medium", "high", "max"},
     "cursor": set(),
+    "grok": {"none", "minimal", "low", "medium", "high", "xhigh", "max"},
 }
 CLAUDE_SAFE_MODE_MIN_VERSION = (2, 1, 169)
 CLAUDE_FABLE_MIN_VERSION = (2, 1, 170)
@@ -1221,11 +1222,18 @@ def safe_engine_env(
         "PI_SKIP_VERSION_CHECK",
         "PI_TELEMETRY",
     }
+    grok_allowed_exact = multi_provider_allowed_exact | {
+        "XAI_API_KEY",
+        "GROK_API_KEY",
+        "GROK_AGENT",
+        "GROK_AGENT_SECRET",
+    }
     engine_allowed_exact = {
         "claude": claude_allowed_exact,
         "codex": codex_allowed_exact,
         "opencode": multi_provider_allowed_exact,
         "pi": pi_allowed_exact,
+        "grok": grok_allowed_exact,
     }.get(engine or "", set())
     allowed_prefixes = ("AUTOREVIEW_FAKE_",)
     custom_provider_env_keys: set[str] = set()
@@ -1289,6 +1297,7 @@ def safe_engine_env(
         "claude": ("CLAUDE_CONFIG_DIR",),
         "codex": ("CODEX_HOME",),
         "pi": ("PI_CODING_AGENT_DIR",),
+        "grok": ("GROK_HOME",),
     }
     for key in engine_config_paths.get(engine or "", ()):
         value = os.environ.get(key)
@@ -9988,6 +9997,82 @@ def run_claude(args: argparse.Namespace, repo: Path, prompt: str) -> str:
     return result.stdout
 
 
+
+def grok_allowed_tools(args: argparse.Namespace) -> str:
+    """Read-only Grok Build tool allowlist for review mode."""
+    tools = [tool.strip() for tool in args.grok_allowed_tools.split(",") if tool.strip()]
+    if not args.web_search:
+        tools = [
+            tool
+            for tool in tools
+            if tool
+            not in {
+                "web_search",
+                "web_fetch",
+                "open_page",
+                "open_page_with_find",
+            }
+        ]
+    return ",".join(tools)
+
+
+def run_grok(args: argparse.Namespace, repo: Path, prompt: str) -> str:
+    """Run Grok Build headless with structured JSON schema output.
+
+    Grok returns an envelope with ``structuredOutput`` (camelCase); extract_json
+    unwraps it. Tools are an allowlist only — denylisting optional tools can
+    break agent-build when scheduler/MCP requirements are unsatisfied.
+    """
+    cmd = [
+        resolve_command(args.grok_bin, repo),
+        "--cwd",
+        str(repo),
+        "--permission-mode",
+        "dontAsk",
+        "--no-subagents",
+        "--output-format",
+        "streaming-json" if args.stream_engine_output else "json",
+        "--json-schema",
+        json.dumps(SCHEMA),
+    ]
+    if args.tools:
+        cmd.extend(["--tools", grok_allowed_tools(args)])
+    else:
+        cmd.extend(["--tools", ""])
+    if args.model:
+        cmd.extend(["--model", args.model])
+    if args.thinking:
+        effort = "xhigh" if args.thinking == "max" else args.thinking
+        cmd.extend(["--reasoning-effort", effort])
+    if not args.web_search:
+        cmd.append("--disable-web-search")
+
+    with tempfile.TemporaryDirectory(
+        prefix="autoreview-grok.",
+        dir=safe_temp_root(repo),
+    ) as tempdir:
+        prompt_path = Path(tempdir) / "prompt.txt"
+        prompt_path.write_text(prompt, encoding="utf-8")
+        cmd.extend(["--prompt-file", str(prompt_path)])
+        result = run_with_heartbeat(
+            cmd,
+            Path(tempdir),
+            label="grok",
+            stream_output=args.stream_engine_output,
+            resolve_root=repo,
+            env=safe_engine_env(
+                repo,
+                [Path(cmd[0]).parent],
+                engine="grok",
+            ),
+        )
+    if result.returncode != 0:
+        raise SystemExit(
+            f"grok engine failed ({result.returncode})\n{result.stderr or result.stdout}"
+        )
+    return result.stdout
+
+
 def run_droid(args: argparse.Namespace, repo: Path, prompt: str) -> str:
     raise SystemExit(
         "droid engine is unavailable: the current Droid CLI cannot disable project instructions and all tools; "
@@ -10488,8 +10573,16 @@ def extract_json(text: str) -> dict[str, Any]:
         raise SystemExit(f"review engine returned non-JSON output: {exc}\n{stripped[:2000]}")
     if isinstance(parsed, dict) and "findings" in parsed:
         return parsed
-    if isinstance(parsed, dict) and isinstance(parsed.get("structured_output"), dict):
-        return parsed["structured_output"]
+    # Claude/harnesses: snake_case; Grok Build: camelCase structuredOutput.
+    for key in ("structured_output", "structuredOutput"):
+        if isinstance(parsed, dict) and isinstance(parsed.get(key), dict):
+            candidate = parsed[key]
+            if "findings" in candidate:
+                return candidate
+    if isinstance(parsed, dict) and isinstance(parsed.get("text"), str):
+        text_json = parse_json_candidate(parsed["text"])
+        if isinstance(text_json, dict) and "findings" in text_json:
+            return text_json
     if isinstance(parsed, dict) and isinstance(parsed.get("result"), dict):
         result_object = parsed["result"]
         if "findings" in result_object:
@@ -11736,7 +11829,16 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--opencode-bin", default=os.environ.get("OPENCODE_BIN", "opencode"))
     parser.add_argument("--pi-bin", default=os.environ.get("PI_BIN", "pi"))
+    parser.add_argument("--grok-bin", default=os.environ.get("GROK_BIN", "grok"))
     parser.add_argument("--no-tools", dest="tools", action="store_false", default=True, help="Disable tools for engines that support it. Codex, Droid, copilot, opencode, and cursor reject no-tools review.")
+    parser.add_argument(
+        "--grok-allowed-tools",
+        default=os.environ.get(
+            "AUTOREVIEW_GROK_TOOLS",
+            "read_file,grep,list_dir",
+        ),
+        help="Comma-separated Grok Build tools allowed in review mode (read-only allowlist).",
+    )
     parser.add_argument("--self-test", action="store_true", help="Run deterministic local autoreview self-tests.")
     parser.add_argument("--self-test-opencode-jsonl-parser", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--self-test-opencode-isolation", action="store_true", help=argparse.SUPPRESS)
@@ -11820,6 +11922,8 @@ def run_engine(args: argparse.Namespace, repo: Path, prompt: str) -> str:
         return run_opencode(args, repo, prompt)
     if args.engine == "cursor":
         return run_cursor(args, repo, prompt)
+    if args.engine == "grok":
+        return run_grok(args, repo, prompt)
     raise SystemExit(f"unsupported engine: {args.engine}")
 
 
